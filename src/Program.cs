@@ -124,6 +124,10 @@ namespace MacintoshWallpaper
             {
                 return RunVSyncBenchmark(args[1]);
             }
+            if (args.Length >= 2 && string.Equals(args[0], "--test-lockscreen", StringComparison.OrdinalIgnoreCase))
+            {
+                return RunLockScreenBridgeTest(args[1]);
+            }
             if (args.Length >= 2 && string.Equals(args[0], "--screenshot-ui", StringComparison.OrdinalIgnoreCase))
             {
                 AssetBundle ab = AssetBundle.Load();
@@ -267,6 +271,18 @@ namespace MacintoshWallpaper
                 miScreensaver.Click += (s, e) => LaunchFullscreenScreensaver(assets, manager.Config);
                 menu.Items.Add(miScreensaver);
 
+                ToolStripMenuItem miLockScreen = new ToolStripMenuItem("锁屏同步 (Windhawk)");
+                miLockScreen.Checked = manager.Config.EnableLockScreen;
+                miLockScreen.Click += (s, e) =>
+                {
+                    manager.Config.EnableLockScreen = !manager.Config.EnableLockScreen;
+                    manager.Config.Save();
+                    manager.UpdateLockScreenBridgeState();
+                    miLockScreen.Checked = manager.Config.EnableLockScreen;
+                    if (settingsForm.Visible) settingsForm.EnsurePreviewRunning();
+                };
+                menu.Items.Add(miLockScreen);
+
                 ToolStripMenuItem miPause = new ToolStripMenuItem("暂停");
                 miPause.Click += (s, e) =>
                 {
@@ -274,6 +290,12 @@ namespace MacintoshWallpaper
                     miPause.Checked = manager.IsPaused;
                 };
                 menu.Items.Add(miPause);
+
+                menu.Opening += (s, e) =>
+                {
+                    miLockScreen.Checked = manager.Config.EnableLockScreen;
+                    miPause.Checked = manager.IsPaused;
+                };
 
                 menu.Items.Add(new ToolStripSeparator());
 
@@ -586,6 +608,77 @@ namespace MacintoshWallpaper
             catch (Exception ex)
             {
                 File.WriteAllText(logPath, "ERROR: " + ex);
+                return 1;
+            }
+        }
+
+        private static int RunLockScreenBridgeTest(string logPath)
+        {
+            try
+            {
+                AssetBundle assets = AssetBundle.Load();
+                MacCanvas canvas = new MacCanvas();
+                SceneDirector dir = new SceneDirector(assets, 0);
+                dir.JumpToSceneByName("IconGarden");
+
+                using (LockScreenBridge bridge = new LockScreenBridge(2560, 1440))
+                using (EventWaitHandle evt = EventWaitHandle.OpenExisting(bridge.EventName))
+                using (D3D11Renderer renderer = new D3D11Renderer(IntPtr.Zero, 1920, 1080))
+                {
+                    for (int i = 0; i < 6; i++)
+                    {
+                        FrameRenderState st = dir.UpdateAndCompose(canvas, 1.0 / 60.0, 1.0, 1.0f, DesktopBehaviorMode.LiveContinuous, true);
+                        ThemeColors col = ColorPalettes.Evaluate(ColorTheme.Blue, 0f, st.SceneSerial);
+                        renderer.RenderLockScreenOffscreenNonBlocking(
+                            canvas.Buffer, canvas.ContentHash, st, col, bridge, LockScreenBridge.FlagSessionLocked);
+                        Thread.Sleep(16);
+                    }
+
+                    bool signaled = evt.WaitOne(100);
+                    LockScreenBridge.FrameHeader hdr;
+                    byte[] px;
+                    bool ok = LockScreenBridge.TryReadSnapshot(out hdr, out px);
+                    if (!ok || px == null)
+                        throw new InvalidOperationException("Failed to read snapshot from LockScreenBridge.");
+
+                    int nonBlack = 0;
+                    for (int p = 0; p < px.Length; p += 4096)
+                    {
+                        if (px[p] != 0 || px[p + 1] != 0 || px[p + 2] != 0)
+                            nonBlack++;
+                    }
+
+                    ulong hbBefore = hdr.HeartbeatTick64;
+                    Thread.Sleep(25);
+                    bridge.TouchHeartbeat(LockScreenBridge.FlagPaused);
+                    LockScreenBridge.FrameHeader hdr2;
+                    byte[] px2;
+                    LockScreenBridge.TryReadSnapshot(out hdr2, out px2);
+
+                    string report = string.Format(
+                        "MapName        : {0}\n" +
+                        "EventName      : {1} (signaled={2})\n" +
+                        "Resolution     : {3}x{4} (stride={5}, bytes={6})\n" +
+                        "Sequence       : {7} (even={8})\n" +
+                        "FrameNumber    : {9}\n" +
+                        "ProducerPid    : {10}\n" +
+                        "NonBlackSamples: {11}\n" +
+                        "HeartbeatDelta : +{12} ms (pausedFlag={13})\n" +
+                        "STATUS         : PASS\n",
+                        bridge.MapName, bridge.EventName, signaled,
+                        hdr.Width, hdr.Height, hdr.Stride, hdr.PayloadBytes,
+                        hdr.Sequence, (hdr.Sequence & 1) == 0,
+                        hdr.FrameNumber, hdr.ProducerPid, nonBlack,
+                        (long)(hdr2.HeartbeatTick64 - hbBefore),
+                        (hdr2.Flags & LockScreenBridge.FlagPaused) != 0);
+
+                    File.WriteAllText(logPath, report);
+                }
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                File.WriteAllText(logPath, "FAIL: " + ex);
                 return 1;
             }
         }

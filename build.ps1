@@ -31,6 +31,7 @@ $pak = Join-Path $root "assets\macintosh.bin"
     (Join-Path $root "src\ColorPalettes.cs") `
     (Join-Path $root "src\SceneDirector.cs") `
     (Join-Path $root "src\D3D11Renderer.cs") `
+    (Join-Path $root "src\LockScreenBridge.cs") `
     (Join-Path $root "src\AppConfig.cs") `
     (Join-Path $root "src\DesktopHost.cs") `
     (Join-Path $root "src\SettingsForm.cs") `

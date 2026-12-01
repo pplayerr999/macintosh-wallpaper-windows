@@ -24,6 +24,7 @@ namespace MacintoshWallpaper
         public int IdleTriggerSeconds = 60;      // Used in MacOSDecelerate mode
         public bool PauseOnFullscreen = true;
         public bool IndependentMultiMonitor = true;
+        public bool EnableLockScreen = false;
         public int TargetFps = 0;                // Legacy compat (0 = NativeVSync)
 
         private static string ConfigPath
@@ -70,6 +71,7 @@ namespace MacintoshWallpaper
                         case "IdleTriggerSeconds": if (int.TryParse(v, out iv)) cfg.IdleTriggerSeconds = Math.Max(10, Math.Min(3600, iv)); break;
                         case "PauseOnFullscreen": if (bool.TryParse(v, out bv)) cfg.PauseOnFullscreen = bv; break;
                         case "IndependentMultiMonitor": if (bool.TryParse(v, out bv)) cfg.IndependentMultiMonitor = bv; break;
+                        case "EnableLockScreen": if (bool.TryParse(v, out bv)) cfg.EnableLockScreen = bv; break;
                     }
                 }
             }
@@ -93,6 +95,7 @@ namespace MacintoshWallpaper
                 sb.AppendLine("IdleTriggerSeconds=" + IdleTriggerSeconds);
                 sb.AppendLine("PauseOnFullscreen=" + PauseOnFullscreen);
                 sb.AppendLine("IndependentMultiMonitor=" + IndependentMultiMonitor);
+                sb.AppendLine("EnableLockScreen=" + EnableLockScreen);
                 sb.AppendLine("TargetFps=" + TargetFps);
                 File.WriteAllText(ConfigPath, sb.ToString(), Encoding.UTF8);
             }

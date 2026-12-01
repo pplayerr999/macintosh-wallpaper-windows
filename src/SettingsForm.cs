@@ -191,6 +191,7 @@ namespace MacintoshWallpaper
         private Label _lblZoomVal;
         private CheckBox _chkPauseFullscreen;
         private CheckBox _chkMultiMonitor;
+        private CheckBox _chkLockScreen;
         private CheckBox _chkAutoStart;
 
         private struct ComboItem<T>
@@ -236,7 +237,7 @@ namespace MacintoshWallpaper
             Panel previewBorder = new Panel
             {
                 Location = SP(leftX, 20),
-                Size = SS(leftW, 248),
+                Size = SS(leftW, 280),
                 BackColor = Color.FromArgb(32, 32, 36),
                 Padding = new Padding(S(2))
             };
@@ -250,37 +251,37 @@ namespace MacintoshWallpaper
 
             int gap4 = 8;
             int btn4W = (leftW - gap4 * 3) / 4; // 104
-            int row1Y = 280;
+            int row1Y = 314;
 
-            Button btnNextScene = CreateStyledButton("下一场景", SP(leftX, row1Y), SS(btn4W, 34), false);
+            Button btnNextScene = CreateStyledButton("下一场景", SP(leftX, row1Y), SS(btn4W, 36), false);
             btnNextScene.Click += (s, e) => _manager.NextSceneAll();
             Controls.Add(btnNextScene);
 
-            Button btnFullscreenTest = CreateStyledButton("全屏预览", SP(leftX + (btn4W + gap4) * 1, row1Y), SS(btn4W, 34), false);
+            Button btnFullscreenTest = CreateStyledButton("全屏预览", SP(leftX + (btn4W + gap4) * 1, row1Y), SS(btn4W, 36), false);
             btnFullscreenTest.Click += (s, e) => Program.LaunchFullscreenScreensaver(_assets, _manager.Config);
             Controls.Add(btnFullscreenTest);
 
-            Button btnExport6K = CreateStyledButton("导出 6K", SP(leftX + (btn4W + gap4) * 2, row1Y), SS(btn4W, 34), false);
+            Button btnExport6K = CreateStyledButton("导出 6K", SP(leftX + (btn4W + gap4) * 2, row1Y), SS(btn4W, 36), false);
             btnExport6K.Click += OnExport6KClicked;
             Controls.Add(btnExport6K);
 
-            Button btnInstallScr = CreateStyledButton("生成 .scr", SP(leftX + (btn4W + gap4) * 3, row1Y), SS(leftW - (btn4W + gap4) * 3, 34), false);
+            Button btnInstallScr = CreateStyledButton("生成 .scr", SP(leftX + (btn4W + gap4) * 3, row1Y), SS(leftW - (btn4W + gap4) * 3, 36), false);
             btnInstallScr.Click += OnExportScreensaverClicked;
             Controls.Add(btnInstallScr);
 
-            int row2Y = 324;
+            int row2Y = 362;
             int btn2W = (leftW - gap4) / 2;
 
-            _btnSetDefaultWall = CreateStyledButton("设为系统默认壁纸", SP(leftX, row2Y), SS(btn2W, 36), false);
+            _btnSetDefaultWall = CreateStyledButton("设为系统默认壁纸", SP(leftX, row2Y), SS(btn2W, 38), false);
             _btnSetDefaultWall.Click += OnSetCurrentAsDefaultWallpaperClicked;
             Controls.Add(_btnSetDefaultWall);
 
-            _btnCustomDefaultWall = CreateStyledButton("选择图片设为默认壁纸...", SP(leftX + btn2W + gap4, row2Y), SS(leftW - btn2W - gap4, 36), false);
+            _btnCustomDefaultWall = CreateStyledButton("选择图片设为默认壁纸...", SP(leftX + btn2W + gap4, row2Y), SS(leftW - btn2W - gap4, 38), false);
             _btnCustomDefaultWall.Click += OnChooseCustomDefaultWallpaperClicked;
             Controls.Add(_btnCustomDefaultWall);
 
-            int row3Y = 370;
-            Button btnApplyHide = CreateStyledButton("隐藏至托盘", SP(leftX, row3Y), SS(leftW, 38), true);
+            int row3Y = 412;
+            Button btnApplyHide = CreateStyledButton("隐藏至托盘", SP(leftX, row3Y), SS(leftW, 40), true);
             btnApplyHide.Click += (s, e) =>
             {
                 _manager.Config.Save();
@@ -416,17 +417,22 @@ namespace MacintoshWallpaper
             _sldZoom.ValueChanged += OnControlChanged;
             Controls.Add(_sldZoom);
 
-            cy += 36;
+            cy += 34;
             _chkPauseFullscreen = new CheckBox { Text = "全屏应用时暂停", Location = SP(rightX + 2, cy), AutoSize = true };
             _chkPauseFullscreen.CheckedChanged += OnControlChanged;
             Controls.Add(_chkPauseFullscreen);
 
-            cy += 28;
+            cy += 26;
             _chkMultiMonitor = new CheckBox { Text = "多屏独立画面", Location = SP(rightX + 2, cy), AutoSize = true };
             _chkMultiMonitor.CheckedChanged += OnControlChanged;
             Controls.Add(_chkMultiMonitor);
 
-            cy += 28;
+            cy += 26;
+            _chkLockScreen = new CheckBox { Text = "锁屏同步 (Windhawk)", Location = SP(rightX + 2, cy), AutoSize = true };
+            _chkLockScreen.CheckedChanged += OnControlChanged;
+            Controls.Add(_chkLockScreen);
+
+            cy += 26;
             _chkAutoStart = new CheckBox { Text = "开机自启", Location = SP(rightX + 2, cy), AutoSize = true };
             _chkAutoStart.CheckedChanged += (s, e) =>
             {
@@ -434,7 +440,7 @@ namespace MacintoshWallpaper
             };
             Controls.Add(_chkAutoStart);
 
-            int bottomMost = Math.Max(row3Y + 38, cy + 28) + 20;
+            int bottomMost = Math.Max(row3Y + 40, cy + 26) + 20;
             ClientSize = SS(rightX + rightW + 20, bottomMost);
         }
 
@@ -502,6 +508,7 @@ namespace MacintoshWallpaper
 
             _chkPauseFullscreen.Checked = c.PauseOnFullscreen;
             _chkMultiMonitor.Checked = c.IndependentMultiMonitor;
+            _chkLockScreen.Checked = c.EnableLockScreen;
             _chkAutoStart.Checked = AppConfig.IsAutoStartEnabled();
             _loading = false;
         }
@@ -525,10 +532,14 @@ namespace MacintoshWallpaper
             c.ZoomScale = _sldZoom.Value / 100f;
             _lblZoomVal.Text = string.Format("缩放 {0:0.00}x", c.ZoomScale);
 
+            bool prevLockScreen = c.EnableLockScreen;
             c.PauseOnFullscreen = _chkPauseFullscreen.Checked;
             c.IndependentMultiMonitor = _chkMultiMonitor.Checked;
+            c.EnableLockScreen = _chkLockScreen.Checked;
 
             c.Save();
+            if (c.EnableLockScreen != prevLockScreen)
+                _manager.UpdateLockScreenBridgeState();
             if (sender == _cmbScene)
                 _manager.ApplyConfigChanges();
         }

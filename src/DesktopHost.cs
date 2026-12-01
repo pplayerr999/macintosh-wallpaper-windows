@@ -400,6 +400,11 @@ namespace MacintoshWallpaper
         private MacCanvas _previewCanvas;
         private volatile bool _previewActive;
 
+        // Opt-in Windhawk Lock-Screen Shared Memory Bridge (0 overhead when disabled)
+        private LockScreenBridge _lockBridge;
+        private volatile bool _sessionLocked;
+        private bool _warmFramePublished;
+
         private Thread _vsyncThread;
         private volatile bool _running;
         public volatile bool IsPaused = false;
@@ -414,6 +419,7 @@ namespace MacintoshWallpaper
 
             Win32Desktop.timeBeginPeriod(1);
             Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+            Microsoft.Win32.SystemEvents.SessionSwitch += OnSessionSwitch;
 
             RebuildSurfaces();
 
@@ -521,11 +527,57 @@ namespace MacintoshWallpaper
             });
         }
 
+        private void SyncLockScreenBridgeLocked()
+        {
+            if (Config.EnableLockScreen)
+            {
+                Rectangle primary = Screen.PrimaryScreen != null
+                    ? Screen.PrimaryScreen.Bounds
+                    : (_surfaces.Count > 0 ? _surfaces[0].TargetMonitorBounds : new Rectangle(0, 0, 1920, 1080));
+                int bw, bh;
+                LockScreenBridge.ComputeBridgeDimensions(primary.Width, primary.Height, out bw, out bh);
+
+                if (_lockBridge == null || _lockBridge.Width != bw || _lockBridge.Height != bh)
+                {
+                    if (_lockBridge != null) _lockBridge.Dispose();
+                    try
+                    {
+                        _lockBridge = new LockScreenBridge(primary.Width, primary.Height);
+                        _warmFramePublished = false;
+                    }
+                    catch
+                    {
+                        _lockBridge = null;
+                    }
+                }
+            }
+            else if (_lockBridge != null)
+            {
+                _lockBridge.Dispose();
+                _lockBridge = null;
+                _warmFramePublished = false;
+                for (int i = 0; i < _surfaces.Count; i++)
+                {
+                    if (_surfaces[i].Renderer != null)
+                        _surfaces[i].Renderer.ReleaseLockScreenResources();
+                }
+            }
+        }
+
+        public void UpdateLockScreenBridgeState()
+        {
+            lock (_renderLock)
+            {
+                SyncLockScreenBridgeLocked();
+            }
+        }
+
         public void ApplyConfigChanges()
         {
             lock (_renderLock)
             {
                 DisplayRefreshHz = Win32Desktop.GetPrimaryDisplayRefreshRate();
+                SyncLockScreenBridgeLocked();
                 foreach (WallpaperSurfaceForm s in _surfaces)
                     s.Director.JumpToSceneByName(Config.SelectedScene);
                 if (_previewDirector != null)
@@ -558,6 +610,7 @@ namespace MacintoshWallpaper
                     surf.InitializeGpuAndAttach();
                     _surfaces.Add(surf);
                 }
+                SyncLockScreenBridgeLocked();
             }
         }
 
@@ -566,12 +619,22 @@ namespace MacintoshWallpaper
             RebuildSurfaces();
         }
 
+        private void OnSessionSwitch(object sender, Microsoft.Win32.SessionSwitchEventArgs e)
+        {
+            if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionLock)
+                _sessionLocked = true;
+            else if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionUnlock)
+                _sessionLocked = false;
+        }
+
         private void VSyncRenderLoop()
         {
             Stopwatch clock = Stopwatch.StartNew();
             double lastWallSec = clock.Elapsed.TotalSeconds;
             double virtualSec = lastWallSec;
             double lastOcclusionCheckSec = -10.0;
+            double lastWarmStageSec = -10.0;
+            double lastHeartbeatSec = -10.0;
             double fpsWindowStart = lastWallSec;
             int fpsFrames = 0;
 
@@ -579,9 +642,70 @@ namespace MacintoshWallpaper
             {
                 if (IsPaused)
                 {
+                    if (Config.EnableLockScreen)
+                    {
+                        double nowPause = clock.Elapsed.TotalSeconds;
+                        if (nowPause - lastHeartbeatSec >= 0.5)
+                        {
+                            lastHeartbeatSec = nowPause;
+                            lock (_renderLock)
+                            {
+                                if (_lockBridge != null)
+                                {
+                                    uint pFlags = LockScreenBridge.FlagPaused | (_sessionLocked ? LockScreenBridge.FlagSessionLocked : 0u);
+                                    _lockBridge.TouchHeartbeat(pFlags);
+                                }
+                            }
+                        }
+                    }
                     Thread.Sleep(50);
                     lastWallSec = clock.Elapsed.TotalSeconds;
                     virtualSec = lastWallSec;
+                    continue;
+                }
+
+                // Dedicated 60 FPS offscreen lock-screen rendering while Windows session is locked (Win+L)
+                if (_sessionLocked)
+                {
+                    if (!Config.EnableLockScreen)
+                    {
+                        Thread.Sleep(100);
+                        lastWallSec = clock.Elapsed.TotalSeconds;
+                        virtualSec = lastWallSec;
+                        continue;
+                    }
+
+                    const double lockInterval = 1.0 / 60.0;
+                    double elapsedLock = clock.Elapsed.TotalSeconds - lastWallSec;
+                    double remLockMs = (lockInterval - elapsedLock) * 1000.0 - 1.5;
+                    if (remLockMs > 1.0)
+                        Thread.Sleep((int)remLockMs);
+                    while (clock.Elapsed.TotalSeconds - lastWallSec < lockInterval)
+                        Thread.SpinWait(32);
+
+                    double nowLockSec = clock.Elapsed.TotalSeconds;
+                    double lockDt = nowLockSec - lastWallSec;
+                    lastWallSec = nowLockSec;
+                    if (lockDt <= 0.0 || lockDt > 0.25)
+                        lockDt = lockInterval;
+                    virtualSec += lockDt;
+
+                    float lockSpecPhase = (float)((virtualSec / Math.Max(15.0, Config.SpectrumCycleSeconds)) % 1.0);
+                    lock (_renderLock)
+                    {
+                        SyncLockScreenBridgeLocked();
+                        if (_lockBridge != null && _surfaces.Count > 0 && _surfaces[0].Renderer != null)
+                        {
+                            WallpaperSurfaceForm s0 = _surfaces[0];
+                            float ph0 = Config.IndependentMultiMonitor ? (lockSpecPhase + s0.SpectrumOffset) : lockSpecPhase;
+                            FrameRenderState st0 = s0.Director.UpdateAndCompose(
+                                s0.Canvas, lockDt, Config.AnimationSpeed, Config.ZoomScale, Config.Behavior, true);
+                            ThemeColors col0 = ColorPalettes.Evaluate(Config.Theme, ph0, st0.SceneSerial);
+                            s0.Renderer.RenderLockScreenOffscreenNonBlocking(
+                                s0.Canvas.Buffer, s0.Canvas.ContentHash, st0, col0, _lockBridge, LockScreenBridge.FlagSessionLocked);
+                            _warmFramePublished = true;
+                        }
+                    }
                     continue;
                 }
 
@@ -666,15 +790,32 @@ namespace MacintoshWallpaper
                         {
                             s.IsOccluded = Config.PauseOnFullscreen && Win32Desktop.IsMonitorCoveredByMaximizedWindow(s.TargetMonitorBounds);
                         }
-                        if (s.IsOccluded || s.Renderer == null) continue;
-                        allOccluded = false;
+
+                        bool forceWarmSeed = (i == 0 && Config.EnableLockScreen && _lockBridge != null && !_warmFramePublished);
+                        if ((s.IsOccluded && !forceWarmSeed) || s.Renderer == null) continue;
+                        if (!s.IsOccluded) allOccluded = false;
 
                         float phase = Config.IndependentMultiMonitor ? (baseSpecPhase + s.SpectrumOffset) : baseSpecPhase;
                         FrameRenderState state = s.Director.UpdateAndCompose(
                             s.Canvas, pllDt, Config.AnimationSpeed, Config.ZoomScale, Config.Behavior, isIdleActive);
 
                         ThemeColors colors = ColorPalettes.Evaluate(Config.Theme, phase, state.SceneSerial + i * 31);
-                        s.Renderer.RenderFrame(s.Canvas.Buffer, s.Canvas.ContentHash, state, colors, vsync: false);
+                        if (i == 0 && Config.EnableLockScreen && _lockBridge != null)
+                        {
+                            bool stageWarm = forceWarmSeed || (nowWallSec - lastWarmStageSec >= 0.20);
+                            if (stageWarm)
+                            {
+                                lastWarmStageSec = nowWallSec;
+                                _warmFramePublished = true;
+                            }
+                            s.Renderer.RenderFrameAndStageLockScreen(
+                                s.Canvas.Buffer, s.Canvas.ContentHash, state, colors,
+                                vsync: false, enqueueStageThisTick: stageWarm, bridge: _lockBridge, bridgeFlags: 0u);
+                        }
+                        else
+                        {
+                            s.Renderer.RenderFrame(s.Canvas.Buffer, s.Canvas.ContentHash, state, colors, vsync: false);
+                        }
                     }
 
                     if (_previewActive && _previewRenderer != null)
@@ -692,6 +833,15 @@ namespace MacintoshWallpaper
 
                 if (allOccluded)
                 {
+                    if (Config.EnableLockScreen && nowWallSec - lastHeartbeatSec >= 0.5)
+                    {
+                        lastHeartbeatSec = nowWallSec;
+                        lock (_renderLock)
+                        {
+                            if (_lockBridge != null)
+                                _lockBridge.TouchHeartbeat(LockScreenBridge.FlagPaused);
+                        }
+                    }
                     // All monitors covered by fullscreen app/game and Settings hidden -> 0% GPU sleep!
                     Thread.Sleep(100);
                     lastWallSec = clock.Elapsed.TotalSeconds;
@@ -723,9 +873,15 @@ namespace MacintoshWallpaper
                 _vsyncThread.Join(1000);
 
             Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+            Microsoft.Win32.SystemEvents.SessionSwitch -= OnSessionSwitch;
             DetachPreviewTarget();
             lock (_renderLock)
             {
+                if (_lockBridge != null)
+                {
+                    _lockBridge.Dispose();
+                    _lockBridge = null;
+                }
                 DisposeSurfacesLocked();
             }
             Win32Desktop.timeEndPeriod(1);

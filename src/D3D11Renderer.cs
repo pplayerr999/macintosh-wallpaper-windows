@@ -9,6 +9,7 @@ namespace MacintoshWallpaper
     {
         #region Native Direct3D 11 & D3DCompiler Structures & Imports
 
+        private const uint D3D_DRIVER_TYPE_UNKNOWN = 0;
         private const uint D3D_DRIVER_TYPE_HARDWARE = 1;
         private const uint D3D_DRIVER_TYPE_WARP = 5;
         private const uint D3D11_SDK_VERSION = 7;
@@ -34,10 +35,12 @@ namespace MacintoshWallpaper
         private const uint D3D11_CPU_ACCESS_READ = 0x20000;
         private const uint D3D11_MAP_READ = 1;
         private const uint D3D11_MAP_WRITE_DISCARD = 4;
+        private const uint D3D11_MAP_FLAG_DO_NOT_WAIT = 0x100000;
         private const uint D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST = 4;
 
         private static readonly Guid IID_ID3D11Texture2D = new Guid("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
         private static readonly Guid IID_IDXGIDevice1 = new Guid("77db970f-6276-48ba-ba28-070143b4392c");
+        private static readonly Guid IID_IDXGIFactory1 = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
 
         [StructLayout(LayoutKind.Sequential)]
         private struct DXGI_RATIONAL { public uint Numerator; public uint Denominator; }
@@ -133,6 +136,25 @@ namespace MacintoshWallpaper
             public float TransitionIn, IsRainbow, Pad0, Pad1;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT_NATIVE { public int Left, Top, Right, Bottom; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private unsafe struct DXGI_OUTPUT_DESC
+        {
+            public fixed ushort DeviceName[32];
+            public RECT_NATIVE DesktopCoordinates;
+            public int AttachedToDesktop;
+            public uint Rotation;
+            public IntPtr Monitor;
+        }
+
+        [DllImport("dxgi.dll", CallingConvention = CallingConvention.StdCall)]
+        private static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr ppFactory);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
         [DllImport("d3d11.dll", CallingConvention = CallingConvention.StdCall)]
         private static extern int D3D11CreateDeviceAndSwapChain(
             IntPtr pAdapter,
@@ -201,6 +223,11 @@ namespace MacintoshWallpaper
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate void OMSetRTVDelegate(IntPtr self, uint count, ref IntPtr rtvs, IntPtr dsv);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate void RSSetVPDelegate(IntPtr self, uint count, ref D3D11_VIEWPORT vp);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate void CopyResourceDelegate(IntPtr self, IntPtr dst, IntPtr src);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate void FlushDelegate(IntPtr self);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int EnumAdapters1Delegate(IntPtr self, uint index, out IntPtr ppAdapter);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int EnumOutputsDelegate(IntPtr self, uint index, out IntPtr ppOutput);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetOutputDescDelegate(IntPtr self, out DXGI_OUTPUT_DESC pDesc);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate IntPtr BlobPtrDelegate(IntPtr self);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate IntPtr BlobSizeDelegate(IntPtr self);
@@ -419,6 +446,18 @@ float4 PSMain(VSOut i) : SV_Target
         private PSSetSRVDelegate _fnPSSetSRV;
         private DrawDelegate _fnDraw;
         private PresentDelegate _fnPresent;
+        private CopyResourceDelegate _fnCopyResource;
+        private FlushDelegate _fnFlush;
+
+        // Opt-in non-blocking 3-slot staging FIFO for Windhawk Lock-Screen Bridge (0 allocations when disabled)
+        private const int LockRingSize = 3;
+        private IntPtr _lockOffscreenTex;
+        private IntPtr _lockOffscreenRtv;
+        private readonly IntPtr[] _lockStagingRing = new IntPtr[LockRingSize];
+        private int _lockReadIdx = 0;
+        private int _lockPendingCount = 0;
+        private uint _lockW = 0;
+        private uint _lockH = 0;
 
         private ulong _lastUploadedHash = 0;
         private uint _width;
@@ -452,6 +491,8 @@ float4 PSMain(VSOut i) : SV_Target
             _fnPSSetCB = VCall<PSSetCBDelegate>(_context, 16);
             _fnPSSetSRV = VCall<PSSetSRVDelegate>(_context, 8);
             _fnDraw = VCall<DrawDelegate>(_context, 13);
+            _fnCopyResource = VCall<CopyResourceDelegate>(_context, 47);
+            _fnFlush = VCall<FlushDelegate>(_context, 111);
             if (_swapChain != IntPtr.Zero)
                 _fnPresent = VCall<PresentDelegate>(_swapChain, 8);
 
@@ -463,6 +504,52 @@ float4 PSMain(VSOut i) : SV_Target
                 VCall<SetMaxFrameLatencyDelegate>(dxgiDev1, 12)(dxgiDev1, 1);
                 SafeRelease(ref dxgiDev1);
             }
+        }
+
+        private static IntPtr TryFindAdapterForWindow(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return IntPtr.Zero;
+            IntPtr hMon = MonitorFromWindow(hwnd, 1u /* MONITOR_DEFAULTTOPRIMARY */);
+            if (hMon == IntPtr.Zero) return IntPtr.Zero;
+
+            Guid iidFac = IID_IDXGIFactory1;
+            IntPtr factory = IntPtr.Zero;
+            try
+            {
+                if (CreateDXGIFactory1(ref iidFac, out factory) < 0 || factory == IntPtr.Zero)
+                    return IntPtr.Zero;
+
+                EnumAdapters1Delegate enumAdapters = VCall<EnumAdapters1Delegate>(factory, 12);
+                for (uint ai = 0; ai < 16; ai++)
+                {
+                    IntPtr adapter = IntPtr.Zero;
+                    if (enumAdapters(factory, ai, out adapter) < 0 || adapter == IntPtr.Zero)
+                        break;
+
+                    EnumOutputsDelegate enumOutputs = VCall<EnumOutputsDelegate>(adapter, 7);
+                    for (uint oi = 0; oi < 16; oi++)
+                    {
+                        IntPtr output = IntPtr.Zero;
+                        if (enumOutputs(adapter, oi, out output) < 0 || output == IntPtr.Zero)
+                            break;
+
+                        DXGI_OUTPUT_DESC desc;
+                        int dhr = VCall<GetOutputDescDelegate>(output, 7)(output, out desc);
+                        SafeRelease(ref output);
+                        if (dhr >= 0 && desc.Monitor == hMon)
+                        {
+                            return adapter; // Caller owns ref
+                        }
+                    }
+                    SafeRelease(ref adapter);
+                }
+            }
+            catch { }
+            finally
+            {
+                SafeRelease(ref factory);
+            }
+            return IntPtr.Zero;
         }
 
         private void InitWithWindow(IntPtr hwnd)
@@ -482,10 +569,30 @@ float4 PSMain(VSOut i) : SV_Target
             scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 
             uint fl;
-            int hr = D3D11CreateDeviceAndSwapChain(
-                IntPtr.Zero, D3D_DRIVER_TYPE_HARDWARE, IntPtr.Zero, 0,
-                IntPtr.Zero, 0, D3D11_SDK_VERSION, ref scd,
-                out _swapChain, out _device, out fl, out _context);
+            int hr = -1;
+            IntPtr monitorAdapter = TryFindAdapterForWindow(hwnd);
+            try
+            {
+                if (monitorAdapter != IntPtr.Zero)
+                {
+                    hr = D3D11CreateDeviceAndSwapChain(
+                        monitorAdapter, D3D_DRIVER_TYPE_UNKNOWN, IntPtr.Zero, 0,
+                        IntPtr.Zero, 0, D3D11_SDK_VERSION, ref scd,
+                        out _swapChain, out _device, out fl, out _context);
+                }
+            }
+            finally
+            {
+                SafeRelease(ref monitorAdapter);
+            }
+
+            if (hr < 0)
+            {
+                hr = D3D11CreateDeviceAndSwapChain(
+                    IntPtr.Zero, D3D_DRIVER_TYPE_HARDWARE, IntPtr.Zero, 0,
+                    IntPtr.Zero, 0, D3D11_SDK_VERSION, ref scd,
+                    out _swapChain, out _device, out fl, out _context);
+            }
 
             if (hr < 0)
             {
@@ -702,6 +809,205 @@ float4 PSMain(VSOut i) : SV_Target
             _fnPresent(_swapChain, vsync ? 1u : 0u, 0u);
         }
 
+        private bool EnsureLockScreenResources(uint w, uint h, bool needOffscreenRt)
+        {
+            if (_lockW != w || _lockH != h)
+            {
+                ReleaseLockScreenResources();
+                _lockW = w;
+                _lockH = h;
+            }
+
+            CreateTexture2DDelegate createTex = VCall<CreateTexture2DDelegate>(_device, 5);
+
+            if (_lockStagingRing[0] == IntPtr.Zero)
+            {
+                D3D11_TEXTURE2D_DESC sd = new D3D11_TEXTURE2D_DESC
+                {
+                    Width = w,
+                    Height = h,
+                    MipLevels = 1,
+                    ArraySize = 1,
+                    Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc = new DXGI_SAMPLE_DESC { Count = 1, Quality = 0 },
+                    Usage = D3D11_USAGE_STAGING,
+                    BindFlags = 0,
+                    CPUAccessFlags = D3D11_CPU_ACCESS_READ
+                };
+                for (int i = 0; i < LockRingSize; i++)
+                {
+                    if (createTex(_device, ref sd, IntPtr.Zero, out _lockStagingRing[i]) < 0 || _lockStagingRing[i] == IntPtr.Zero)
+                    {
+                        ReleaseLockScreenResources();
+                        return false;
+                    }
+                }
+                _lockReadIdx = 0;
+                _lockPendingCount = 0;
+            }
+
+            if (needOffscreenRt && (_lockOffscreenTex == IntPtr.Zero || _lockOffscreenRtv == IntPtr.Zero))
+            {
+                SafeRelease(ref _lockOffscreenRtv);
+                SafeRelease(ref _lockOffscreenTex);
+
+                D3D11_TEXTURE2D_DESC rtd = new D3D11_TEXTURE2D_DESC
+                {
+                    Width = w,
+                    Height = h,
+                    MipLevels = 1,
+                    ArraySize = 1,
+                    Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc = new DXGI_SAMPLE_DESC { Count = 1, Quality = 0 },
+                    Usage = D3D11_USAGE_DEFAULT,
+                    BindFlags = D3D11_BIND_RENDER_TARGET
+                };
+                if (createTex(_device, ref rtd, IntPtr.Zero, out _lockOffscreenTex) < 0 || _lockOffscreenTex == IntPtr.Zero)
+                    return false;
+
+                if (VCall<CreateRTVDelegate>(_device, 9)(_device, _lockOffscreenTex, IntPtr.Zero, out _lockOffscreenRtv) < 0 || _lockOffscreenRtv == IntPtr.Zero)
+                {
+                    SafeRelease(ref _lockOffscreenTex);
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        public void HarvestLockScreenPending(LockScreenBridge bridge, uint flags)
+        {
+            if (bridge == null || _lockPendingCount <= 0) return;
+
+            int latestReadySlot = -1;
+            D3D11_MAPPED_SUBRESOURCE latestMapped = default(D3D11_MAPPED_SUBRESOURCE);
+
+            while (_lockPendingCount > 0)
+            {
+                int slot = _lockReadIdx;
+                IntPtr stageTex = _lockStagingRing[slot];
+                if (stageTex == IntPtr.Zero)
+                {
+                    _lockReadIdx = (slot + 1) % LockRingSize;
+                    _lockPendingCount--;
+                    continue;
+                }
+
+                D3D11_MAPPED_SUBRESOURCE mapped;
+                int hr = _fnMap(_context, stageTex, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, out mapped);
+                if (hr < 0)
+                {
+                    // DXGI_ERROR_WAS_STILL_DRAWING: return immediately with 0.00ms GPU stall!
+                    break;
+                }
+
+                if (latestReadySlot >= 0)
+                {
+                    // Older ready frame superseded by a newer ready frame -> unmap without extra memcpy
+                    _fnUnmap(_context, _lockStagingRing[latestReadySlot], 0);
+                }
+
+                latestReadySlot = slot;
+                latestMapped = mapped;
+                _lockReadIdx = (slot + 1) % LockRingSize;
+                _lockPendingCount--;
+            }
+
+            if (latestReadySlot >= 0)
+            {
+                try
+                {
+                    bridge.PublishFrame(latestMapped.pData, (int)latestMapped.RowPitch, (int)_lockW, (int)_lockH, flags);
+                }
+                finally
+                {
+                    _fnUnmap(_context, _lockStagingRing[latestReadySlot], 0);
+                }
+            }
+        }
+
+        public void RenderFrameAndStageLockScreen(
+            byte[] macBuffer, ulong contentHash, FrameRenderState state, ThemeColors colors,
+            bool vsync, bool enqueueStageThisTick, LockScreenBridge bridge, uint bridgeFlags)
+        {
+            if (_swapChain == IntPtr.Zero || _rtv == IntPtr.Zero) return;
+
+            UploadCanvasAndDraw(_rtv, _width, _height, macBuffer, contentHash, state, colors);
+
+            if (bridge != null)
+            {
+                uint bw = (uint)bridge.Width;
+                uint bh = (uint)bridge.Height;
+                bool reuseBackBuffer = (bw == _width && bh == _height);
+
+                if (EnsureLockScreenResources(bw, bh, !reuseBackBuffer))
+                {
+                    HarvestLockScreenPending(bridge, bridgeFlags);
+
+                    if (enqueueStageThisTick && _lockPendingCount < LockRingSize)
+                    {
+                        int writeSlot = (_lockReadIdx + _lockPendingCount) % LockRingSize;
+                        if (reuseBackBuffer)
+                        {
+                            Guid iid = IID_ID3D11Texture2D;
+                            IntPtr backBuf;
+                            if (VCall<GetBufferDelegate>(_swapChain, 9)(_swapChain, 0, ref iid, out backBuf) >= 0 && backBuf != IntPtr.Zero)
+                            {
+                                _fnCopyResource(_context, _lockStagingRing[writeSlot], backBuf);
+                                SafeRelease(ref backBuf);
+                                _lockPendingCount++;
+                            }
+                        }
+                        else
+                        {
+                            UploadCanvasAndDraw(_lockOffscreenRtv, bw, bh, macBuffer, contentHash, state, colors);
+                            _fnCopyResource(_context, _lockStagingRing[writeSlot], _lockOffscreenTex);
+                            _lockPendingCount++;
+                        }
+                    }
+                }
+            }
+
+            _fnPresent(_swapChain, vsync ? 1u : 0u, 0u);
+        }
+
+        public void RenderLockScreenOffscreenNonBlocking(
+            byte[] macBuffer, ulong contentHash, FrameRenderState state, ThemeColors colors,
+            LockScreenBridge bridge, uint bridgeFlags)
+        {
+            if (bridge == null) return;
+            uint bw = (uint)bridge.Width;
+            uint bh = (uint)bridge.Height;
+            if (!EnsureLockScreenResources(bw, bh, true)) return;
+
+            HarvestLockScreenPending(bridge, bridgeFlags);
+
+            if (_lockPendingCount < LockRingSize)
+            {
+                int writeSlot = (_lockReadIdx + _lockPendingCount) % LockRingSize;
+                UploadCanvasAndDraw(_lockOffscreenRtv, bw, bh, macBuffer, contentHash, state, colors);
+                _fnCopyResource(_context, _lockStagingRing[writeSlot], _lockOffscreenTex);
+                _fnFlush(_context);
+                _lockPendingCount++;
+            }
+
+            HarvestLockScreenPending(bridge, bridgeFlags);
+        }
+
+        public void ReleaseLockScreenResources()
+        {
+            for (int i = 0; i < LockRingSize; i++)
+            {
+                SafeRelease(ref _lockStagingRing[i]);
+            }
+            SafeRelease(ref _lockOffscreenRtv);
+            SafeRelease(ref _lockOffscreenTex);
+            _lockReadIdx = 0;
+            _lockPendingCount = 0;
+            _lockW = 0;
+            _lockH = 0;
+        }
+
         public void RenderOffscreenPng(int width, int height, byte[] macBuffer, FrameRenderState state, ThemeColors colors, string outputPath)
         {
             D3D11_TEXTURE2D_DESC rtDesc = new D3D11_TEXTURE2D_DESC
@@ -768,6 +1074,7 @@ float4 PSMain(VSOut i) : SV_Target
 
         public void Dispose()
         {
+            ReleaseLockScreenResources();
             SafeRelease(ref _macSrv);
             SafeRelease(ref _macTex);
             SafeRelease(ref _cbuffer);
